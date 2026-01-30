@@ -1,0 +1,9 @@
+.vs/
+*.ipch
+*.obj
+*.exe
+*.pdb
+*.ilk
+*.log
+x64
+ntfs_resizer
