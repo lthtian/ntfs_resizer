@@ -1,4 +1,5 @@
-#include "ntfs_analyzer.h"`r`n#include <objbase.h>
+#include "ntfs_analyzer.h"
+#include <objbase.h>
 
 void RunList::Print() const {
     if (runs.empty()) {
@@ -53,6 +54,24 @@ NTFSAnalyzer::~NTFSAnalyzer() {
         DeviceIoControl(hVolume, FSCTL_UNLOCK_VOLUME, NULL, 0, NULL, 0, &bytes_returned, NULL);
         CloseHandle(hVolume);
     }
+}
+
+bool NTFSAnalyzer::OpenVolumeReadOnly(const wchar_t* volume_path) {
+    std::wcout << L"[*] 以只读方式打开卷: " << volume_path << std::endl;
+    if (hVolume && hVolume != INVALID_HANDLE_VALUE) {
+        CloseHandle(hVolume);
+    }
+
+    hVolume = CreateFileW(volume_path, GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS, NULL);
+
+    if (hVolume == INVALID_HANDLE_VALUE) {
+        std::cerr << "[-] 只读句柄打开失败。" << std::endl;
+        return false;
+    }
+
+    return true;
 }
 
 bool NTFSAnalyzer::OpenVolume(const wchar_t* volume_path) {
@@ -124,6 +143,34 @@ bool NTFSAnalyzer::OpenVolume(const wchar_t* volume_path) {
 }
 
 // 读取引导扇区
+bool NTFSAnalyzer::ReadNtfsVolumeData() {
+    if (hVolume == INVALID_HANDLE_VALUE) {
+        std::cerr << "[-] NTFS 卷句柄无效，无法读取卷信息。" << std::endl;
+        return false;
+    }
+
+    NTFS_VOLUME_DATA_BUFFER ntfsData = {};
+    DWORD bytesReturned = 0;
+    if (!DeviceIoControl(hVolume, FSCTL_GET_NTFS_VOLUME_DATA, NULL, 0,
+        &ntfsData, sizeof(ntfsData), &bytesReturned, NULL)) {
+        std::cerr << "[-] 读取 NTFS 卷信息失败，错误码: " << GetLastError() << std::endl;
+        return false;
+    }
+
+    // 仅填充 ReadPartitionInfos/PrintPartitionInfo 需要的字段
+    boot_sector.bytes_per_sector = (uint16_t)ntfsData.BytesPerSector;
+    boot_sector.sectors_per_cluster = (uint8_t)(ntfsData.BytesPerCluster / ntfsData.BytesPerSector);
+    boot_sector.mft_start_cluster = ntfsData.MftStartLcn.QuadPart;
+    boot_sector.mftmirr_start_cluster = ntfsData.Mft2StartLcn.QuadPart;
+
+    // 从 NTFS_VOLUME_DATA_BUFFER 直接得到记录大小
+    mft_record_size = (int32_t)ntfsData.BytesPerFileRecordSegment;
+    bytes_per_sector = ntfsData.BytesPerSector;
+    bytes_per_cluster = ntfsData.BytesPerCluster;
+
+    return true;
+}
+
 bool NTFSAnalyzer::ReadBootSector() {
     DWORD bytes_read = 0;
     DWORD sector_size = 512;  // 目前先固定512字节
@@ -1588,6 +1635,26 @@ std::string GuidToString(const GUID& guid) {
 }
 
 
+
+std::string PartitionTypeToLabel(const GUID& typeGuid) {
+    // Common GPT partition type GUIDs
+    static const GUID EFI_SYSTEM_PARTITION = { 0xC12A7328, 0xF81F, 0x11D2, {0xBA,0x4B,0x00,0xA0,0xC9,0x3E,0xC9,0x3B} };
+    static const GUID MSR_PARTITION = { 0xE3C9E316, 0x0B5C, 0x4DB8, {0x81,0x7D,0xF9,0x2D,0xF0,0x02,0x15,0xAE} };
+    static const GUID BASIC_DATA_PARTITION = { 0xEBD0A0A2, 0xB9E5, 0x4433, {0x87,0xC0,0x68,0xB6,0xB7,0x26,0x99,0xC7} };
+    static const GUID RECOVERY_PARTITION = { 0xDE94BBA4, 0x06D1, 0x4D40, {0xA1,0x6A,0xBF,0xD5,0x01,0x79,0xD6,0xAC} };
+
+    if (IsEqualGUID(typeGuid, EFI_SYSTEM_PARTITION)) return "EFI";
+    if (IsEqualGUID(typeGuid, MSR_PARTITION)) return "MSR";
+    if (IsEqualGUID(typeGuid, BASIC_DATA_PARTITION)) return "Data";
+    if (IsEqualGUID(typeGuid, RECOVERY_PARTITION)) return "Recovery";
+    return "Other";
+}
+
+std::wstring EnsureTrailingBackslash(const std::wstring& path) {
+    if (path.empty()) return path;
+    if (path.back() == L'\\') return path;
+    return path + L"\\";
+}
 
 bool WaitForVolumeReady(const std::string& drive_letter) {
     std::string path = drive_letter;
@@ -4117,28 +4184,267 @@ bool NTFSAnalyzer::ReadDiskInfo(int driveIndex) {
     return true;
 }
 
-void NTFSAnalyzer::PrintDriveLayout(int driveIndex) {
+bool NTFSAnalyzer::ReadPartitionInfos(int driveIndex) {
+    partition_infos.clear();
+
     if (!ReadDiskInfo(driveIndex)) {
+        return false;
+    }
+
+    std::wstring path = L"\\\\.\\PhysicalDrive" + std::to_wstring(driveIndex);
+    HANDLE hDisk = CreateFileW(path.c_str(), GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+        OPEN_EXISTING, 0, NULL);
+
+    if (hDisk == INVALID_HANDLE_VALUE) {
+        std::cerr << "[-] 无法打开物理驱动器，请确保以管理员权限运行。错误代码: "
+            << GetLastError() << std::endl;
+        return false;
+    }
+
+    const DWORD bufferSize = 16384;
+    std::vector<BYTE> buffer(bufferSize);
+    DWORD bytesReturned = 0;
+
+    BOOL result =
+        DeviceIoControl(hDisk, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, NULL, 0,
+            buffer.data(), bufferSize, &bytesReturned, NULL);
+
+    if (!result) {
+        std::cerr << "[-] 获取磁盘布局失败。错误代码: " << GetLastError()
+            << std::endl;
+        CloseHandle(hDisk);
+        return false;
+    }
+
+    DRIVE_LAYOUT_INFORMATION_EX* layout =
+        reinterpret_cast<DRIVE_LAYOUT_INFORMATION_EX*>(buffer.data());
+
+    for (DWORD i = 0; i < layout->PartitionCount; ++i) {
+        PARTITION_INFORMATION_EX& part = layout->PartitionEntry[i];
+        if (part.PartitionNumber == 0) continue;
+
+        PartitionInfo info;
+        info.disk_id = driveIndex;
+        info.part_number = part.PartitionNumber;
+        info.start_offset = (uint64_t)part.StartingOffset.QuadPart;
+        info.length = (uint64_t)part.PartitionLength.QuadPart;
+
+        if (layout->PartitionStyle == PARTITION_STYLE_GPT) {
+            info.partition_type_guid = GuidToString(part.Gpt.PartitionType);
+            info.partition_id_guid = GuidToString(part.Gpt.PartitionId);
+            info.partition_type_label = PartitionTypeToLabel(part.Gpt.PartitionType);
+        }
+
+        if (disk_info.bytes_per_sector > 0) {
+            info.first_sector = info.start_offset / disk_info.bytes_per_sector;
+            if (info.length > 0) {
+                info.last_sector =
+                    (info.start_offset + info.length - 1) / disk_info.bytes_per_sector;
+            }
+            info.total_sectors = info.length / disk_info.bytes_per_sector;
+        }
+
+        info.volume_guid_path = GetVolumePathFromDiskPartition(
+            (DWORD)driveIndex, (DWORD)part.PartitionNumber);
+        info.mount_point = info.volume_guid_path.empty() ? L"" : GetMountPoint(info.volume_guid_path);
+
+        if (!info.volume_guid_path.empty()) {
+            std::wstring volPath = EnsureTrailingBackslash(info.volume_guid_path);
+
+            wchar_t fsName[MAX_PATH] = { 0 };
+            DWORD serial = 0;
+            if (GetVolumeInformationW(volPath.c_str(), NULL, 0, &serial, NULL, NULL,
+                fsName, ARRAYSIZE(fsName))) {
+                info.volume_serial = serial;
+                info.file_system = WStringToString(fsName);
+            }
+
+            ULARGE_INTEGER freeBytes = { 0 };
+            ULARGE_INTEGER totalBytes = { 0 };
+            ULARGE_INTEGER totalFree = { 0 };
+            if (GetDiskFreeSpaceExW(volPath.c_str(), &freeBytes, &totalBytes,
+                &totalFree)) {
+                info.usage.total_bytes = (uint64_t)totalBytes.QuadPart;
+                info.usage.free_bytes = (uint64_t)totalFree.QuadPart;
+                info.usage.used_bytes = info.usage.total_bytes - info.usage.free_bytes;
+            }
+
+            if (info.file_system == "NTFS") {
+                // 仅对当前已打开/解析的目标卷填充 NTFS 细节
+                if (!volume_guid_path.empty() && !info.volume_guid_path.empty() &&
+                    _wcsicmp(info.volume_guid_path.c_str(), volume_guid_path.c_str()) == 0) {
+                    info.sectors_per_cluster = boot_sector.sectors_per_cluster;
+
+                    uint32_t bytes_per_sector = boot_sector.bytes_per_sector;
+                    uint32_t bytes_per_cluster =
+                        bytes_per_sector * boot_sector.sectors_per_cluster;
+
+                    int8_t clusters_per_mft = boot_sector.clusters_per_mft_record;
+                    uint32_t mft_record_size = 0;
+                    if (clusters_per_mft > 0) {
+                        mft_record_size = clusters_per_mft * bytes_per_cluster;
+                    }
+                    else {
+                        mft_record_size = 1u << (-clusters_per_mft);
+                    }
+                    if (bytes_per_sector > 0) {
+                        info.sectors_per_record = mft_record_size / bytes_per_sector;
+                    }
+
+                    int8_t clusters_per_index = boot_sector.clusters_per_index_record;
+                    uint32_t index_record_size = 0;
+                    if (clusters_per_index > 0) {
+                        index_record_size = clusters_per_index * bytes_per_cluster;
+                    }
+                    else {
+                        index_record_size = 1u << (-clusters_per_index);
+                    }
+
+                    info.mft_lcn = boot_sector.mft_start_cluster;
+                    info.mftmirr_lcn = boot_sector.mftmirr_start_cluster;
+                }
+            }
+        }
+
+        partition_infos.push_back(info);
+    }
+
+    CloseHandle(hDisk);
+    return true;
+}
+
+void NTFSAnalyzer::PrintPartitionInfo(int driveIndex, int partNumber) {
+    if (!ReadPartitionInfos(driveIndex)) {
         return;
     }
 
-    std::cout << "\n================ 磁盘 " << driveIndex << " 属性信息 ================" << std::endl;
-    std::cout << "设备名称: " << (disk_info.model.empty() ? "Unknown" : disk_info.model) << std::endl;
-    std::cout << "介质类型: " << (disk_info.media_type.empty() ? "Unknown" : disk_info.media_type) << std::endl;
-    std::cout << "分区风格: " << (disk_info.partition_style.empty() ? "Unknown" : disk_info.partition_style) << std::endl;
-    std::cout << "Cylinders: " << disk_info.cylinders << std::endl;
-    std::cout << "Heads: " << disk_info.heads << std::endl;
-    std::cout << "Sectors Per Track: " << disk_info.sectors_per_track << std::endl;
-    std::cout << "Bytes Per Sector: " << disk_info.bytes_per_sector << std::endl;
-    std::cout << "Physical Sectors: " << disk_info.physical_sectors << std::endl;
-    if (!disk_info.disk_guid.empty()) {
-        std::cout << "GPT GUID: " << disk_info.disk_guid << std::endl;
+    PartitionInfo* target = nullptr;
+    for (auto& info : partition_infos) {
+        if ((int)info.part_number == partNumber) {
+            target = &info;
+            break;
+        }
     }
-    if (disk_info.size_bytes > 0) {
-        double size_gb = (double)disk_info.size_bytes / (1024 * 1024 * 1024);
-        std::cout << "Total Size: " << std::fixed << std::setprecision(2) << size_gb << " GB" << std::endl;
+
+    if (!target) {
+        std::cerr << "[-] 未找到分区信息: Disk " << driveIndex << " Part " << partNumber << std::endl;
+        return;
     }
-    std::cout << "============================================================" << std::endl;
+
+    // 如果是 NTFS 但未填充细节，尝试只读打开目标卷获取引导扇区信息
+    if (target->file_system == "NTFS" && target->sectors_per_cluster == 0 && !target->volume_guid_path.empty()) {
+        std::wstring volPath = EnsureTrailingBackslash(target->volume_guid_path);
+        if (OpenVolumeReadOnly(volPath.c_str()) && ReadNtfsVolumeData()) {
+            target->sectors_per_cluster = boot_sector.sectors_per_cluster;
+
+            uint32_t bytes_per_sector = boot_sector.bytes_per_sector ? boot_sector.bytes_per_sector : this->bytes_per_sector;
+            uint32_t bytes_per_cluster = bytes_per_sector * boot_sector.sectors_per_cluster;
+
+            int8_t clusters_per_mft = boot_sector.clusters_per_mft_record;
+            uint32_t mft_record_size_local = 0;
+            if (clusters_per_mft > 0) {
+                mft_record_size_local = clusters_per_mft * bytes_per_cluster;
+            }
+            else if (clusters_per_mft < 0) {
+                mft_record_size_local = 1u << (-clusters_per_mft);
+            }
+            else if (mft_record_size > 0) {
+                mft_record_size_local = (uint32_t)mft_record_size;
+            }
+            if (bytes_per_sector > 0 && mft_record_size_local > 0) {
+                target->sectors_per_record = mft_record_size_local / bytes_per_sector;
+            }
+
+            int8_t clusters_per_index = boot_sector.clusters_per_index_record;
+            uint32_t index_record_size_local = 0;
+            if (clusters_per_index > 0) {
+                index_record_size_local = clusters_per_index * bytes_per_cluster;
+            }
+            else if (clusters_per_index < 0) {
+                index_record_size_local = 1u << (-clusters_per_index);
+            }
+            target->mft_lcn = boot_sector.mft_start_cluster;
+            target->mftmirr_lcn = boot_sector.mftmirr_start_cluster;
+        }
+
+        if (hVolume != INVALID_HANDLE_VALUE) {
+            CloseHandle(hVolume);
+            hVolume = INVALID_HANDLE_VALUE;
+        }
+    }
+
+    std::cout << "\n================ 分区信息 ================" << std::endl;
+    std::cout << "Disk: " << driveIndex << "  Partition: " << partNumber << std::endl;
+    std::cout << "Type GUID: " << (target->partition_type_guid.empty() ? "Unknown" : target->partition_type_guid) << std::endl;
+    std::cout << "Type Label: " << (target->partition_type_label.empty() ? "Unknown" : target->partition_type_label) << std::endl;
+    std::cout << "Partition ID: " << (target->partition_id_guid.empty() ? "Unknown" : target->partition_id_guid) << std::endl;
+    std::cout << "File System: " << (target->file_system.empty() ? "Unknown" : target->file_system) << std::endl;
+    if (target->volume_serial != 0) {
+        std::cout << "Serial Number: 0x" << std::hex << target->volume_serial << std::dec << std::endl;
+    }
+    std::cout << "Start Offset: " << target->start_offset << std::endl;
+    std::cout << "Length: " << target->length << std::endl;
+    std::cout << "First Sector: " << target->first_sector << std::endl;
+    std::cout << "Last Sector: " << target->last_sector << std::endl;
+    std::cout << "Total Sectors: " << target->total_sectors << std::endl;
+    std::cout << "Mount Point: " << WStringToString(target->mount_point) << std::endl;
+    std::cout << "Volume GUID: " << WStringToString(target->volume_guid_path) << std::endl;
+
+    if (target->usage.total_bytes > 0) {
+        double total_gb = (double)target->usage.total_bytes / (1024 * 1024 * 1024);
+        double used_gb = (double)target->usage.used_bytes / (1024 * 1024 * 1024);
+        double free_gb = (double)target->usage.free_bytes / (1024 * 1024 * 1024);
+        std::cout << "Total: " << std::fixed << std::setprecision(2) << total_gb << " GB" << std::endl;
+        std::cout << "Used: " << std::fixed << std::setprecision(2) << used_gb << " GB" << std::endl;
+        std::cout << "Free: " << std::fixed << std::setprecision(2) << free_gb << " GB" << std::endl;
+    }
+
+    if (target->file_system == "NTFS" && target->sectors_per_cluster > 0) {
+        std::cout << "Sectors per Cluster: " << target->sectors_per_cluster
+                  << " (" << (target->sectors_per_cluster * (boot_sector.bytes_per_sector ? boot_sector.bytes_per_sector : 512)) << " bytes)" << std::endl;
+        std::cout << "Sectors per Record: " << target->sectors_per_record
+                  << " (" << (target->sectors_per_record * (boot_sector.bytes_per_sector ? boot_sector.bytes_per_sector : 512)) << " bytes)" << std::endl;
+        std::cout << "$MFT LCN: " << target->mft_lcn << std::endl;
+        std::cout << "$MFTMirr LCN: " << target->mftmirr_lcn << std::endl;
+    }
+
+    std::cout << "==========================================" << std::endl;
+}
+
+void NTFSAnalyzer::PrintDriveLayout(int driveIndex) {
+  if (!ReadDiskInfo(driveIndex)) {
+    return;
+  }
+
+  std::cout << "\n================ 磁盘 " << driveIndex
+            << " 属性信息 ================" << std::endl;
+  std::cout << "设备名称: "
+            << (disk_info.model.empty() ? "Unknown" : disk_info.model)
+            << std::endl;
+  std::cout << "介质类型: "
+            << (disk_info.media_type.empty() ? "Unknown" : disk_info.media_type)
+            << std::endl;
+  std::cout << "分区风格: "
+            << (disk_info.partition_style.empty() ? "Unknown"
+                                                  : disk_info.partition_style)
+            << std::endl;
+  std::cout << "Cylinders: " << disk_info.cylinders << std::endl;
+  std::cout << "Heads: " << disk_info.heads << std::endl;
+  std::cout << "Sectors Per Track: " << disk_info.sectors_per_track
+            << std::endl;
+  std::cout << "Bytes Per Sector: " << disk_info.bytes_per_sector << std::endl;
+  std::cout << "Physical Sectors: " << disk_info.physical_sectors << std::endl;
+  if (!disk_info.disk_guid.empty()) {
+    std::cout << "GPT GUID: " << disk_info.disk_guid << std::endl;
+  }
+  if (disk_info.size_bytes > 0) {
+    double size_gb = (double)disk_info.size_bytes / (1024 * 1024 * 1024);
+    std::cout << "Total Size: " << std::fixed << std::setprecision(2) << size_gb
+              << " GB" << std::endl;
+  }
+  std::cout << "============================================================"
+            << std::endl;
 }
 
 
@@ -4173,6 +4479,24 @@ bool NTFSAnalyzer::ForceUpdateDiskProperties(int disk_index) {
     }
     return result;
 }
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 
 

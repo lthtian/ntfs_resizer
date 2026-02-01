@@ -2,7 +2,6 @@
 #define NTFS_ANALYZER_H
 
 #include <windows.h>
-#include <winioctl.h>
 #include <iostream>
 #include <iomanip>
 #include <vector>
@@ -135,6 +134,41 @@ struct ATTR_DEF_ENTRY {
     uint64_t max_size;     // 偏移 0x90
 };
 
+struct UsageInfo {
+    uint64_t total_bytes = 0;
+    uint64_t used_bytes = 0;
+    uint64_t free_bytes = 0;
+};
+
+struct PartitionInfo {
+    int disk_id = -1;
+    uint32_t part_number = 0;
+
+    uint64_t start_offset = 0;
+    uint64_t length = 0;
+
+    std::string partition_type_guid;
+    std::string partition_id_guid;
+    std::string partition_type_label; // EFI/MSR/Recovery/Data/Other
+
+    std::wstring volume_guid_path;
+    std::wstring mount_point;
+
+    std::string file_system;
+    uint32_t volume_serial = 0;
+
+    uint64_t first_sector = 0;
+    uint64_t last_sector = 0;
+    uint64_t total_sectors = 0;
+
+    UsageInfo usage;
+
+    uint32_t sectors_per_cluster = 0;
+    uint32_t sectors_per_record = 0;
+    uint64_t mft_lcn = 0;
+    uint64_t mftmirr_lcn = 0;
+};
+
 struct DiskInfo {
     int disk_id = -1;
     std::string model;
@@ -152,6 +186,7 @@ struct DiskInfo {
     uint32_t heads = 0;
     uint32_t sectors_per_track = 0;
 };
+
 class NTFSAnalyzer {
 public:
     HANDLE hVolume;
@@ -187,6 +222,7 @@ public:
     std::wstring volume_guid_path;
 
     DiskInfo disk_info;
+    std::vector<PartitionInfo> partition_infos;
 
 public:
     NTFSAnalyzer();
@@ -196,9 +232,13 @@ public:
 
     // 申请卷句柄(读写), 会验证是否可以卸载和锁定
     bool OpenVolume(const wchar_t* volume_path);
+    // 只读方式打开卷句柄(不卸载/不锁定)
+    bool OpenVolumeReadOnly(const wchar_t* volume_path);
 
     // 解析引导扇区数据
     bool ReadBootSector();
+    // 通过系统 API 读取 NTFS 关键信息(低权限)
+    bool ReadNtfsVolumeData();
 
     // 解析记录0的RL, 用于修改RL
     bool InitRecord0RunList();
@@ -211,8 +251,12 @@ public:
     void SetupEnvironment();
 
     // 解析目标分区具体信息 (offset / length / end)
-    bool ReadPartition(int drive_index, DWORD partition_number);   // 读取磁盘基础信息
+    bool ReadPartition(int drive_index, DWORD partition_number);
+
+    // 读取磁盘基础信息
     bool ReadDiskInfo(int drive_index);
+    bool ReadPartitionInfos(int drive_index);
+    void PrintPartitionInfo(int drive_index, int part_number);
 
 
     //--------核心基础操作-------//
@@ -408,6 +452,18 @@ public:
 };
 
 #endif // NTFS_ANALYZER_H
+
+
+
+
+
+
+
+
+
+
+
+
 
 
 
